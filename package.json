@@ -1,0 +1,36 @@
+{
+  "name": "@open-mcp-ai/zero-memcp-js",
+  "version": "0.1.0",
+  "description": "zero-memcp client capability package: one transport, one write, so every host lands memory in the same shape.",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./transport": "./transport.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.mjs",
+    "transport.mjs",
+    "test/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node test.mjs"
+  },
+  "keywords": [
+    "zero-memcp",
+    "memory",
+    "mcp",
+    "model-context-protocol"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/open-mcp-ai/zero-memcp-js.git"
+  }
+}
