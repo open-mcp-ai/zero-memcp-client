@@ -1,4 +1,4 @@
-# zero-memcp-js
+# zero-memcp-client
 
 zero-memcp 的**客户端能力包**：一份传输层、一个写入原语。
 
@@ -28,7 +28,7 @@ sessions/<会话id>/<日期>/<槽>/<轮次id>/<片名>
 ## 用法
 
 ```js
-import { createClient } from '@open-mcp-ai/zero-memcp-js'
+import { createClient } from '@open-mcp-ai/zero-memcp-client'
 
 const mem = createClient({
   endpoint: 'http://127.0.0.1:1729',

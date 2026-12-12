@@ -1,5 +1,5 @@
 {
-  "name": "@open-mcp-ai/zero-memcp-js",
+  "name": "@open-mcp-ai/zero-memcp-client",
   "version": "0.1.0",
   "description": "zero-memcp client capability package: one transport, one write, so every host lands memory in the same shape.",
   "license": "MIT",
@@ -31,6 +31,6 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/open-mcp-ai/zero-memcp-js.git"
+    "url": "git+https://github.com/open-mcp-ai/zero-memcp-client.git"
   }
 }

@@ -1,4 +1,4 @@
-// zero-memcp-js：zero-memcp 的公共客户端能力包。
+// zero-memcp-client：zero-memcp 的公共客户端能力包。
 //
 // # 它解决什么问题
 //
