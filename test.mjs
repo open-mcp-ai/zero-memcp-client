@@ -88,6 +88,7 @@ const client = createClient({ endpoint, token: 'tok-1', identityName: 'weft' })
 // 整表写入：cmd 里只有语法，片名与正文都在 args 里。
 const round = await client.putRound({
   branch: 'A/b@main',
+  path: 'record',
   session: 's-1',
   at: '2026-11-11T11:30:32.322+08:00',
   q: '问的是什么',
@@ -102,7 +103,10 @@ assert.equal(req1.url, '/mcp')
 assert.equal(req1.json.method, 'tools/call')
 assert.equal(req1.json.params.name, 'mem')
 assert.equal(req1.auth, 'Bearer tok-1')
-assert.equal(req1.json.params.arguments.cmd, 'put --branch A/b@main --session s-1 --at 2026-11-11T11:30:32.322+08:00')
+assert.equal(
+  req1.json.params.arguments.cmd,
+  'put record/ --branch A/b@main --session s-1 --at 2026-11-11T11:30:32.322+08:00',
+)
 // 正文一个字都不在 cmd 里：分号、换行、`--at` 字样都只是数据。
 assert.deepEqual(req1.json.params.arguments.args, {
   'q.md': '问的是什么',
@@ -110,7 +114,7 @@ assert.deepEqual(req1.json.params.arguments.args, {
   't/001.md': '想',
 })
 
-// 单片写入：--as 说片名，正文走 vars。
+// 单片写入：--as 说片名，正文走 vars。没给 path 就是分支根，不补斜杠。
 const one = await client.putPiece({
   branch: 'A/b@main',
   session: 's-1',

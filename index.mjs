@@ -107,6 +107,7 @@ export async function callMem(transport, cmd, { vars, args, timeoutMs = 15000, s
  * @param {object} round
  * @param {string} round.branch   写进哪条版本线（`proj@branch`）。必填——
  *                                猜分支就是写进另一条线且不报错。
+ * @param {string} [round.path]   写到分支里的哪个目录（缺省=分支根）。
  * @param {string} round.session  会话 id。轮次必须有会话，服务端会拒空值。
  * @param {string} [round.at]     这一轮的时刻（RFC3339）。重放时必须给，
  *                                否则整段历史都会被标成重放那一天。
@@ -135,7 +136,10 @@ export async function putRound(transport, round, { timeoutMs = 60000 } = {}) {
     throw new Error('putRound: session is required — every round belongs to a session')
   }
 
-  const head = ['put', `--branch ${round.branch}`, `--session ${round.session}`]
+  const head = ['put']
+  const where = pathArg(round.path)
+  if (where) head.push(where)
+  head.push(`--branch ${round.branch}`, `--session ${round.session}`)
   if (round.at) head.push(`--at ${round.at}`)
   const cmd = head.join(' ')
 
@@ -152,6 +156,7 @@ export async function putRound(transport, round, { timeoutMs = 60000 } = {}) {
  * @param {object} transport
  * @param {object} piece
  * @param {string} piece.branch
+ * @param {string} [piece.path]
  * @param {string} piece.session
  * @param {string} piece.name     轮次目录里的相对名：q.md / a.md / t/001.md
  * @param {string} piece.text
@@ -165,7 +170,10 @@ export async function putPiece(transport, piece, { timeoutMs = 60000 } = {}) {
   if (!piece.branch) throw new Error('putPiece: branch is required')
   if (!piece.session) throw new Error('putPiece: session is required')
 
-  const head = ['put', `--branch ${piece.branch}`, `--session ${piece.session}`, `--as ${name}`]
+  const head = ['put']
+  const where = pathArg(piece.path)
+  if (where) head.push(where)
+  head.push(`--branch ${piece.branch}`, `--session ${piece.session}`, `--as ${name}`)
   if (piece.at) head.push(`--at ${piece.at}`)
 
   const out = await callMem(transport, head.join(' '), {
@@ -197,6 +205,19 @@ export function roundPieces(round) {
     if (t) out[normalizePieceName(name)] = t
   }
   return out
+}
+
+/**
+ * 位置参数里的落点目录。
+ *
+ * 空 = 不写（分支根）。非空就补一个尾斜杠：`put A/b@main:record` 与
+ * `put A/b@main:record/` 在服务端是同一件事，但只有后者一眼看得出
+ * 「这是目录不是文件名」。
+ */
+function pathArg(path) {
+  const p = String(path ?? '').trim()
+  if (!p || p === '/') return ''
+  return p.endsWith('/') ? p : `${p}/`
 }
 
 /**
