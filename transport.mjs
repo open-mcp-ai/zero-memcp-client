@@ -20,7 +20,7 @@ const require = createRequire(import.meta.url)
 /**
  * 负责「这台机器该跑哪个 zero-memcp」的那个包装器。
  *
- * 和 `npx @open-mcp-ai/zero-memcp` 跑的是同一个文件：它解析平台、按需下载
+ * 和 `npx zero-memcp` 跑的是同一个文件：它解析平台、按需下载
  * 对应该平台的二进制、校验 sha256，然后把 argv 交过去。装好之后就只是一个
  * stat，启动离线且瞬时。
  *
@@ -33,7 +33,7 @@ const require = createRequire(import.meta.url)
  */
 function wrapperPath() {
   try {
-    return require.resolve('@open-mcp-ai/zero-memcp/bin/zero-memcp.js')
+    return require.resolve('zero-memcp/bin/zero-memcp.js')
   } catch {
     // 没装依赖（开发时直接跑这个仓）——回退到 PATH，报错交给 spawn。
     return null

@@ -1,0 +1,34 @@
+{
+  "name": "@open-mcp-ai/zero-memcp-client",
+  "version": "0.1.3",
+  "description": "Alias for zero-memcp-client — one implementation, two names. Prefer the short name.",
+  "license": "MIT",
+  "type": "module",
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./transport": "./transport.mjs",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.mjs",
+    "transport.mjs",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "zero-memcp-client": "^0.1.3"
+  },
+  "keywords": [
+    "zero-memcp",
+    "memory",
+    "mcp",
+    "model-context-protocol"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/open-mcp-ai/zero-memcp-client.git"
+  }
+}
