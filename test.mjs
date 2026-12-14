@@ -61,6 +61,34 @@ const server = createServer((req, res) => {
       )
       return
     }
+    // 联想：没带 --scope 的落空，带了的按 scope 名回一段可辨认的正文。
+    if (json?.params?.arguments?.cmd?.startsWith('recall')) {
+      const sc = json.params.arguments.vars?.S
+      const text =
+        !sc || sc === 'proj@fact' || sc === 'proj@record'
+          ? `no matches${sc ? ' under scope ' + sc : ''}`
+          : sc === 'proj@q'
+            ? 'proj@q:s/2026-11-11/069/t/q.md (0.71)'
+            : sc === 'proj@t'
+              ? 'proj@q:s/2026-11-11/069/t/t/001.md (0.71)'
+            : 'proj@thought:x.md (0.71)\n    ↳ 命中：推演'
+      res.end(
+        JSON.stringify({ jsonrpc: '2.0', id: json.id, result: { content: [{ type: 'text', text }] } }),
+      )
+      return
+    }
+    // hydrate：命中后按地址读回正文。
+    if (json?.params?.arguments?.cmd === 'read $A') {
+      const a = json.params.arguments.vars?.A || ''
+      res.end(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: json.id,
+          result: { content: [{ type: 'text', text: `正文：${a}` }] },
+        }),
+      )
+      return
+    }
     const n = Object.keys(json?.params?.arguments?.args || {}).length
     res.end(
       JSON.stringify({
@@ -133,6 +161,113 @@ assert.equal(req2.json.params.arguments.vars.TEXT, '单片')
 // 服务端的拒绝原样穿给调用方，不包成「调用失败」。
 await assert.rejects(() => client.call('boom'), /地址不存在/)
 await assert.rejects(() => client.call('iserror'), /动词拒绝了/)
+
+// ── 落盘钩子：一轮一次、去重、空轮不写 ───────────
+{
+  const record = client.record({ branch: 'A/b@main', path: 'record', session: 's-1' })
+  const out = await record({ q: '问', a: '答', thought: '想' })
+  assert.ok(out.dir, '落盘钩子要给出轮次目录')
+  assert.match(seen.at(-1).json.params.arguments.cmd, /^put record\/ --branch A\/b@main --session s-1 --at /)
+
+  // 同一条答不写第二遍：答的全文哈希就是键。
+  const n = seen.length
+  assert.equal(await record({ q: '问', a: '答', thought: '想' }), null)
+  assert.equal(seen.length, n, '重复的轮次不能再发一次请求')
+
+  // 同一个问配不同的答要写（追问很常见）——前缀判重会把这一轮吃掉。
+  assert.ok(await record({ q: '问', a: '答二' }))
+
+  // 没有可写的片就不发请求。
+  const m = seen.length
+  assert.equal(await record({}), null)
+  assert.equal(seen.length, m, '空轮次不该发请求')
+
+  // thought:false 时思维链不进库。
+  const noThought = client.record({ branch: 'A/b@main', session: 's-1', thought: false })
+  await noThought({ q: '问', a: '答三', thought: '这段不该出现' })
+  assert.deepEqual(Object.keys(seen.at(-1).json.params.arguments.args), ['q.md', 'a.md'])
+}
+
+// ── 注入钩子：一层一条、命中即停、全落空返回空串 ───────
+{
+  const inject = client.inject({ scopes: ['proj@fact', 'proj@record', 'proj@thought'] })
+  const before = seen.length
+  const text = await inject('数据库选型')
+  assert.match(text, /^<recalled_memories>/)
+  assert.match(text, /推演/)
+
+  // 三次 recall（fact 空、record 空、thought 命中）+ 一次 read（hydrate）。
+  const calls = seen.slice(before).filter((c) => c.json.params.arguments.cmd.startsWith('recall'))
+  assert.equal(calls.length, 3, '应该一层一条，命中即停')
+  assert.deepEqual(
+    calls.map((c) => c.json.params.arguments.vars),
+    [
+      { Q: '数据库选型', S: 'proj@fact' },
+      { Q: '数据库选型', S: 'proj@record' },
+      { Q: '数据库选型', S: 'proj@thought' },
+    ],
+  )
+  // 查询词永远走 vars，不拼进 cmd。
+  assert.equal(calls[0].json.params.arguments.cmd, 'recall $Q --scope $S')
+
+  // 命中后要把正文读回来——只给地址等于把「去查」又丢回给模型。
+  const reads = seen.slice(before).filter((c) => c.json.params.arguments.cmd === 'read $A')
+  assert.equal(reads.length, 1, '命中后应该读回正文')
+  assert.deepEqual(reads[0].json.params.arguments.vars, { A: 'proj@thought:x.md' })
+  assert.match(text, /正文：proj@thought:x\.md/)
+
+  // 命中轮次里的任何一片，都读它**所在的轮次目录**：
+  // 一次 read 拿回问+答+全部思维链（服务端拼好的），而按片读只拿到一片——
+  // 命中的是推理片就只有过程没结论，命中的是 q.md 就只有问题没有答案。
+  const qHit = client.inject({ scopes: ['proj@q'] })
+  const n3 = seen.length
+  await qHit('数据库选型')
+  assert.deepEqual(
+    seen
+      .slice(n3)
+      .filter((c) => c.json.params.arguments.cmd === 'read $A')
+      .map((c) => c.json.params.arguments.vars.A),
+    ['proj@q:s/2026-11-11/069/t'],
+    'q.md 命中要换成它所在的轮次目录，而不是那片自己',
+  )
+
+  // 命中思维链同理：t/001.md 也要换成轮次目录（去掉片名再去掉 t/）。
+  const tHit = client.inject({ scopes: ['proj@t'] })
+  const n4 = seen.length
+  await tHit('数据库选型')
+  assert.deepEqual(
+    seen
+      .slice(n4)
+      .filter((c) => c.json.params.arguments.cmd === 'read $A')
+      .map((c) => c.json.params.arguments.vars.A),
+    ['proj@q:s/2026-11-11/069/t'],
+    't/NNN.md 命中要换成它所在的轮次目录',
+  )
+
+  // hydrate:0 关掉展开。
+  const off = client.inject({ scopes: ['proj@thought'], hydrate: 0 })
+  const n2 = seen.length
+  await off('数据库选型')
+  assert.equal(
+    seen.slice(n2).filter((c) => c.json.params.arguments.cmd === 'read $A').length,
+    0,
+    'hydrate:0 时不该读正文',
+  )
+
+  // 全部落空：返回空串，宿主直接跳过注入。
+  const none = client.inject({ scopes: ['proj@fact'] })
+  assert.equal(await none('无中生有'), '')
+
+  // 没给范围就不带 scope 查一条。
+  await client.inject({})('无中生有')
+  assert.equal(seen.at(-1).json.params.arguments.cmd, 'recall $Q')
+  assert.deepEqual(seen.at(-1).json.params.arguments.vars, { Q: '无中生有' })
+
+  // 空问题不查：一次白往返也不该发。
+  const k = seen.length
+  assert.equal(await client.inject({ scopes: ['proj@fact'] })('  '), '')
+  assert.equal(seen.length, k)
+}
 
 // ── 缺参数要报出是哪个参数 ──────────────────────────────────────────
 {

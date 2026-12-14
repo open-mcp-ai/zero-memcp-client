@@ -136,17 +136,30 @@ export function planZeroSessions(root) {
  *
  * 一轮 = 同一个 session + 同一个秒。
  */
-export function planWeftRecords(root) {
+export function planWeftRecords(root, skip) {
+  const skipOf = skipFn(skip)
   const groups = new Map()
   const noSession = []
   const orphans = []
+  const flat = []
   const timeline = new Map()
 
   for (const rel of walk(root)) {
+    // 残留清单在分组之前过：清单里的文件不是轮次的片，混进组里会让
+    // 那一轮多出 t/NNN.md，也会把「2,859 轮」这个数字污染掉。
+    if (skipOf && skipOf(rel)) continue
     const c = rel.split('/')
     const di = c.findIndex((x) => DATE.test(x))
     if (di < 0) {
-      orphans.push({ path: rel, why: 'no <date>/ under it' })
+      // 没有轮次坐标，也没有日期目录：它是随笔，不是某一轮。落点仍然要
+      // 有时刻，否则服务端按「现在」算槽，一篇 11 月的随笔会说成今天写的。
+      const body = readFileSync(join(root, rel), 'utf8')
+      const at = looseDate(rel, body)
+      if (!at) {
+        orphans.push({ path: rel, why: '既没有日期目录，也没有 created/at，文件名里也没有日期' })
+        continue
+      }
+      flat.push({ session: '', rel, tree: `skills/${looseTree(rel)}`, date: at.date, sec: at.sec, micro: 0 })
       continue
     }
     // 槽可以缺：老库有一部分是 `<日期>/<时刻>.md`（槽还没分层时的写法）。
@@ -157,7 +170,15 @@ export function planWeftRecords(root) {
     const slot = c.length > di + 2 ? c[di + 1] : ''
     const m = ROUND_ID.exec(c[c.length - 1])
     if (!m) {
-      orphans.push({ path: rel, why: 'not <HHMMSS>.<us>-<seq>-<endpoint>.md: ' + c[c.length - 1] })
+      // 名字不是轮次 id（是内容哈希或人取的名字）：它是随笔。时刻从
+      // frontmatter 或文件名里的日期读，读不出来才报。
+      const body = readFileSync(join(root, rel), 'utf8')
+      const at = looseDate(rel, body)
+      if (!at) {
+        orphans.push({ path: rel, why: 'not <HHMMSS>.<us>-<seq>-<endpoint>.md: ' + c[c.length - 1] })
+        continue
+      }
+      flat.push({ session: '', rel, tree: `skills/${looseTree(rel)}`, date: at.date, sec: at.sec, micro: 0 })
       continue
     }
     const body = readFileSync(join(root, rel), 'utf8')
@@ -171,31 +192,51 @@ export function planWeftRecords(root) {
       // 没有会话 id 就没有轮次坐标。归属由 resolveUnsessoned 按上下文连续
       // 判，不在这里猜——猜错就是把 A 的思考塞进 B 的轮次。
       noSession.push({
-        path: rel, tree: c[0], endpoint, at,
+        path: rel, tree: `skills/${c[0]}`, endpoint, at,
         date: c[di], slot, sec: m[1], micro: Number(m[2]),
       })
       continue
     }
     // 时间轴：锚点。会话归属只在同一台服务器的写入序列里才有意义。
     if (!timeline.has(endpoint)) timeline.set(endpoint, [])
-    timeline.get(endpoint).push({ at, session })
+    timeline.get(endpoint).push({ at, session, date: c[di], sec: m[1] })
     const key = [session, c[di], slot, m[1]].join('\u0000')
     let g = groups.get(key)
     if (!g) {
       g = { session, date: c[di], slot, sec: m[1], pieces: [] }
       groups.set(key, g)
     }
-    g.pieces.push({ micro: Number(m[2]), path: rel, tree: c[0], raw: body })
+    g.pieces.push({ micro: Number(m[2]), path: rel, tree: `skills/${c[0]}`, raw: body })
+  }
+
+  // 同一秒就是同一轮——轮次本来就是这么切的。所以同一秒里只要有一片写了
+  // session，这一秒的其余片就属于那个会话。这不是猜，是同一条规则的另一次
+  // 应用：`record/…-14` 没写 session，同微秒的 `thought/…-15` 写了。
+  const secSess = new Map()
+  for (const list of timeline.values()) {
+    for (const k of list) {
+      const key = k.date + '\u0000' + k.sec
+      let ss = secSess.get(key)
+      if (!ss) secSess.set(key, (ss = new Set()))
+      ss.add(k.session)
+    }
+  }
+  const anchored = new Map()
+  const rest = []
+  for (const p of noSession) {
+    const ss = secSess.get(p.date + '\u0000' + p.sec)
+    if (ss && ss.size === 1) anchored.set(p.path, [...ss][0])
+    else rest.push(p)
   }
 
   // 剩下没有 session 的，按上下文连续判归属：同一台服务器上，两段已知
   // 会话之间夹着的一段无会话写入，若前后是同一个会话，那它就是那个会话的
   // 中间段（写侧当时只是没写 session 字段，不是换了会话）。
-  const resolved = resolveUnsessoned(noSession, timeline)
+  const resolved = resolveUnsessoned(rest, timeline)
   for (const [path, session] of resolved.assigned) {
     const p = noSession.find((x) => x.path === path)
     if (!p) continue
-    const key = [session, p.date, p.slot, p.sec].join(' ')
+    const key = [session, p.date, p.slot, p.sec].join('\u0000')
     let g = groups.get(key)
     if (!g) {
       g = { session, date: p.date, slot: p.slot, sec: p.sec, pieces: [] }
@@ -203,24 +244,105 @@ export function planWeftRecords(root) {
     }
     g.pieces.push({ micro: p.micro, path: p.path, tree: p.tree, raw: readFileSync(join(root, p.path), 'utf8') })
   }
-  const rounds = roundsFromPieces(groups)
-  const left = noSession.length - resolved.assigned.size
+  for (const [path, session] of anchored) {
+    const p = noSession.find((x) => x.path === path)
+    if (!p) continue
+    const key = [session, p.date, p.slot, p.sec].join('\u0000')
+    let g = groups.get(key)
+    if (!g) {
+      g = { session, date: p.date, slot: p.slot, sec: p.sec, pieces: [] }
+      groups.set(key, g)
+    }
+    g.pieces.push({ micro: p.micro, path: p.path, tree: p.tree, raw: readFileSync(join(root, p.path), 'utf8') })
+  }
+
+  // 剩下的歧义段：问答对能成轮次（认不出是哪个会话，但它确实是一问一答，
+  // 压进随笔就是把一轮拆成一篇）；真平铺的按老树名落 skills/。
+  // 会话 id 用 weft-unsorted —— 这是明说的合成会话，不是猜出来的归属。
+  for (const a of resolved.ambiguous) {
+    for (const rel of a.paths) {
+      const raw = readFileSync(join(root, rel), 'utf8')
+      const c = rel.split('/')
+      const di = c.findIndex((x) => DATE.test(x))
+      const m = ROUND_ID.exec(c[c.length - 1])
+      const first = c[0]
+      // 根下的散片（`<日期>/<时刻>.md`、`xxx.md/<日期>/…`）归 record：
+      // 它们本来就是记录树，只是写的时候没带树名。
+      const tree = DATE.test(first) || first.endsWith('.md') ? 'record' : first.replace(/\.md$/, '')
+      if (classify(raw).kind === 'qa') {
+        const key = 'weft-unsorted' + '\u0000' + c[di] + '\u0000' + m[1]
+        let g = groups.get(key)
+        if (!g) {
+          g = { session: 'weft-unsorted', date: c[di], slot: c.length > di + 2 ? c[di + 1] : '', sec: m[1], pieces: [] }
+          groups.set(key, g)
+        }
+        g.pieces.push({ micro: Number(m[2]), path: rel, tree: 'skills/' + tree, raw })
+      } else {
+        flat.push({ session: '', rel, tree: 'skills/' + tree, date: c[di], sec: m[1], micro: Number(m[2]) })
+      }
+    }
+  }
+  const rounds = roundsFromPieces(groups).concat(flat)
+  const left = 0
   return {
     rounds,
     collisions: [],
     orphans,
     noSession,
-    ambiguous: resolved.ambiguous,
+    ambiguous: [],
+    flat,
     left,
     timeline,
     stats: {
       ...statsOf(rounds, [], orphans),
       noSession: noSession.length,
+      anchored: anchored.size,
       assigned: resolved.assigned.size,
-      ambiguous: resolved.ambiguous.reduce((n, a) => n + a.n, 0),
+      ambiguous: 0,
+      flat: flat.length,
       left,
     },
   }
+}
+
+/**
+ * 随笔的树名：第一段，根下的散片归 `record`。
+ *
+ * `weft/qqmcp-status-2026-11-11.md/2026-11-11/…` 这种是旧服务端把 put 的
+ * 第一段当成树名写出来的，树名末尾的 `.md` 不是文件后缀，是那一行输入
+ * 自带的——归一掉，否则会落出一个叫 `qqmcp-status-2026-11-11.md` 的树。
+ */
+export function looseTree(rel) {
+  const first = rel.split('/')[0]
+  if (DATE.test(first) || first.endsWith('.md')) return 'record'
+  return first.replace(/\.md$/, '')
+}
+
+/**
+ * 随笔的时刻。三个来源，按可信度排：frontmatter 的 at/created（写侧当时
+ * 写的）、路径里的日期目录、文件名里的 YYYYMMDD。
+ *
+ * 全部读不出来就返回 null——让调用方报出来，而不是拿文件系统的修改时间
+ * 冒充：`scan/` 是导出的副本，所有文件的 mtime 都是导出那一刻。
+ */
+const LOOSE_AT = {
+  // 名字里没有日期，frontmatter 也没有。日期是从「它被谁提到」查出来的：
+  // `thought/2026-11-24/122407.931820-176-laptop.md` 里列出了这一批探针
+  // （probe-cold-backup-v2/v3 + probe-diff-rootcause）全部已进 rock64 的
+  // main.record 树。所以它属于 2026-11-24 那一批，不是随手编的日期。
+  'probe-diff-rootcause.md': { date: '2026-11-24', sec: '122407' },
+}
+
+export function looseDate(rel, body) {
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(body)
+  const head = fm ? fm[1] : ''
+  const f = /^\s*(?:created|at):\s*(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})/m.exec(head)
+  if (f) return { date: f[1], sec: f[2] + f[3] + f[4] }
+  const c = rel.split('/')
+  for (const seg of c) if (DATE.test(seg)) return { date: seg, sec: '000000' }
+  const n = /(\d{4})(\d{2})(\d{2})/.exec(c[c.length - 1])
+  if (n) return { date: `${n[1]}-${n[2]}-${n[3]}`, sec: '000000' }
+  return LOOSE_AT[c[c.length - 1]] || null
 }
 
 /**
@@ -405,12 +527,49 @@ function firstKnownAfter(known, ats, at) {
  */
 export function planLoose(root, trees) {
   const rounds = []
+  const orphans = []
   for (const rel of walk(root)) {
     const c = rel.split('/')
     if (c[0] === 'sessions' || !trees.includes(c[0])) continue
-    rounds.push({ session: '', date: '', sec: '', name: `notes/${rel}`, rel })
+    // `.meta` 是写侧留下的侧车（session/时间戳之类的索引字段），不是内容。
+    // 新形状里元数据由服务端从落点算，抄一份进来就是两份真值。
+    if (!rel.endsWith('.md')) continue
+    // 老树名整棵搬进 notes/：`thought/2026-11-24/006/x.md` → 树名
+    // `notes/thought`，日期与时刻由 --at 给。树名不能带日期（服务端会拒），
+    // 所以只取第一段当树名，剩下的靠 --at 还原。
+    //
+    // 时刻从文件名里读：老命名是 `<HHMMSS>.<微秒>-<序号>-<endpoint>.md`，
+    // 日期在上一层目录。读不出来就报出来，不拿写入时刻冒充——那会把
+    // 一篇 11 月的随笔说成今天写的。
+    const m = ROUND_ID.exec(c[c.length - 1])
+    const date = c.length >= 3 && DATE.test(c[1]) ? c[1] : ''
+    if (date && !m) {
+      // 文件名是内容哈希（老 qa/thought/doc 的写法）：`<date>/<slot>/<16 hex>.md`。
+      // 时刻读不出来，但槽是时间桶——槽 076 就是当天第 76 个十分钟。
+      // 用槽起点当 --at：语料本来最细也只到槽，写秒是编的。
+      const slot = c.length >= 4 ? c[2] : ''
+      if (/^\d{3}$/.test(slot)) {
+        const min = Number(slot) * 10
+        rounds.push({
+          session: '', rel, tree: `skills/${c[0]}`,
+          date, sec: `${pad(Math.floor(min / 60))}${pad(min % 60)}00`, micro: 0,
+        })
+        continue
+      }
+    }
+    if (!m || !date) {
+      orphans.push({ path: rel, why: '读不出日期与时刻，落点只能靠猜' })
+      continue
+    }
+    rounds.push({
+      session: '', rel, tree: `skills/${c[0]}`,
+      date, sec: m[1], micro: Number(m[2]),
+    })
   }
-  return { rounds, collisions: [], orphans: [], stats: { items: rounds.length } }
+  return {
+    rounds, collisions: [], orphans,
+    stats: { items: rounds.length, orphans: orphans.length },
+  }
 }
 
 function pick(g) {
@@ -496,28 +655,38 @@ export function atOf(r) {
  * @param {{root: string, branch: string, tree?: string, dryRun?: boolean, limit?: number, onRound?: Function}} opts
  */
 export async function runPlan(client, plan, opts) {
-  const { root, branch, tree = '', dryRun = false, limit = Infinity, onRound } = opts
+  const { root, branch, tree = '', dryRun = false, limit = Infinity, onRound, skip } = opts
+  const skipOf = skipFn(skip)
   const written = []
   const failed = []
+  const skipped = []
   let streak = 0
   let n = 0
   for (const r of plan.rounds) {
     if (n >= limit) break
+    // 残留清单先过：dry-run 也要报，否则数字对不上。
+    if (skipOf && !r.pieces && skipOf(r.rel)) {
+      skipped.push({ ...pick(r), rel: r.rel })
+      continue
+    }
     if (dryRun) {
       n++
       continue
     }
     try {
-      if (r.name) {
-        // 松散件：单片、按老树名落。服务端给日期。
-        await client.putPiece({
-          branch,
-          session: r.session || undefined,
-          name: r.name,
-          text: readFileSync(join(root, r.rel), 'utf8'),
-        })
+      if (r.tree) {
+        // 松散件：树名 + --at。日期与时刻都从老路径里读出来，服务端按
+        // --at 算槽位，于是 `thought/2026-11-24/006/x.md` 落在
+        // `notes/thought/2026-11-24/006/`——老位置原样，只是换了顶层树名。
+        //
+        // 不用 putPiece：那是轮次部件（--as），服务端会要求 --session，
+        // 而随笔不属于任何一轮。
+        await client.call(
+          `put ${r.tree} --branch ${branch} --at ${atOf(r)} -- $TEXT`,
+          { vars: { TEXT: readFileSync(join(root, r.rel), 'utf8') } },
+        )
       } else {
-        await client.putRound({ branch, path: tree, session: r.session, at: atOf(r), pieces: r.pieces })
+        await client.putRound({ branch, path: r.path || tree, session: r.session, at: atOf(r), pieces: r.pieces })
       }
       streak = 0
       written.push({ ...pick(r), pieces: r.pieces ? Object.keys(r.pieces).length : 1 })
@@ -531,7 +700,29 @@ export async function runPlan(client, plan, opts) {
     }
     n++
   }
-  return { written, failed, attempted: n }
+  return { written, failed, attempted: n, skipped }
+}
+
+/**
+ * 逐文件核实过的残留清单（`docs/rebuild/junk.tsv` 的第二列）。
+ *
+ * 这是一份人看过的名单，不是规则：凭名字或长度判「这是测试」会误杀
+ * 真结论（`probe-cold-backup` 里写的就是冷备份闭环的验证结果）。所以
+ * 只认这一份写死的文件，认得的方式是路径，且允许去掉第一段树名——
+ * 因为清单里的路径是相对 `scan/` 的，而导入时 root 已经进到树里面了。
+ */
+export function skipFn(file) {
+  if (!file) return null
+  const set = new Set()
+  for (const line of readFileSync(file, 'utf8').split('\n')) {
+    const c = line.split('	')
+    if (c.length < 2 || !c[1]) continue
+    const p = c[1]
+    set.add(p)
+    const i = p.indexOf('/')
+    if (i > 0) set.add(p.slice(i + 1))
+  }
+  return (rel) => set.has(rel)
 }
 
 // ── CLI ────────────────────────────────────────────────────────────
@@ -559,9 +750,10 @@ if (basename(process.argv[1] || '') === self) {
     )
     process.exit(2)
   }
+  const skip = flag('skip', '')
   const plan =
     kind === 'zero-sessions' ? planZeroSessions(root)
-    : kind === 'weft-records' ? planWeftRecords(root)
+    : kind === 'weft-records' ? planWeftRecords(root, skip)
     : kind === 'loose' ? planLoose(root, String(flag('trees', LOOSE_TREES.join(','))).split(','))
     : null
   if (!plan) {
