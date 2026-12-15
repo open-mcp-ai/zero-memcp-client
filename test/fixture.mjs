@@ -241,7 +241,7 @@ const srv = await startServer(bin)
 console.log(`服务：${srv.endpoint}\n数据：${srv.data}\n模型：${LLM.model}\n`)
 
 const client = createClient({ endpoint: srv.endpoint })
-const record = client.record({ branch: BRANCH, session: 'fixture-1' })
+const record = client.record({ branch: BRANCH })
 const inject = client.inject({ scopes: [BRANCH], ...(process.env.FIXTURE_HYDRATE ? { hydrate: Number(process.env.FIXTURE_HYDRATE) } : {}) })
 
 const facts = makeFacts(FACTS)

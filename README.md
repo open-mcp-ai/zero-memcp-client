@@ -20,12 +20,15 @@ pi 扩展、dsh 插件、一次性导入脚本都往记忆库里写东西，也�
 
 ## 落盘形状不在这里
 
-**这里不拼路径。** 轮次坐标（会话、时刻、片名）交给服务端，形状由服务端
-唯一的落盘规则决定：
+**这里不拼路径。** 轮次坐标（时刻、片名）和落点（树名）交给服务端，形状由
+服务端唯一的落盘规则决定：
 
 ```
-sessions/<会话id>/<日期>/<槽>/<轮次id>/<片名>
+<树名>/<日期>/<槽>/<轮次id>/<片名>
 ```
+
+树名来自 role 的 `--land`（`proj@branch:tree`），客户端从服务端读回来用
+（`mem.land()`），不自己配一份。
 
 客户端拼路径会让两边各有一份形状，改一处忘一处，于是库里同时存在两种
 布局——那正是要避免的事。
@@ -43,13 +46,13 @@ const mem = createClient({
 // 一次写完一轮：问、答、思维链
 const { dir, pieces } = await mem.putRound({
   branch: 'BlackEggAI/zero@main',
-  session: '01a243ea-6196-723a-8dec-7cf98b2440ae',
+  path: 'chat',                          // 缺省用 role 的 land
   at: '2026-11-11T11:30:32.322+08:00',   // 重放时必须给
   q: '问的是什么',
   a: '答的是什么',
   thought: '思维链……',                    // 切成 t/001.md、t/002.md …
 })
-// dir    = 'BlackEggAI/zero@main:sessions/<会话>/2026-11-11/069/113032.322000-local'
+// dir    = 'BlackEggAI/zero@main:chat/2026-11-11/069/113032.322000-local'
 // pieces = ['a.md', 'q.md', 't/001.md']
 ```
 
@@ -59,8 +62,8 @@ const { dir, pieces } = await mem.putRound({
 边聊边写用单片：
 
 ```js
-await mem.putPiece({ branch, session, at, name: 'q.md', text: '问' })
-await mem.putPiece({ branch, session, at, name: 'a.md', text: '答' })
+await mem.putPiece({ branch, path: 'chat', at, name: 'q.md', text: '问' })
+await mem.putPiece({ branch, path: 'chat', at, name: 'a.md', text: '答' })
 // 同一个 --at → 追加到同一个轮次目录
 ```
 
@@ -78,7 +81,7 @@ await mem.call('recall $Q --scope BlackEggAI/zero@main:fact', { vars: { Q: '数�
 宿主真正要接的只有两行。时序在客户端，形状在服务端：
 
 ```js
-const record = mem.record({ branch, path: 'record', session })   // 挂到「这一轮结束」
+const record = mem.record({ branch, path: 'chat' })                // 挂到「这一轮结束」
 const inject = mem.inject({ scopes: [fact, record, thought] })     // 挂到「这一轮开始」
 
 await record({ q, a, thought })   // 空轮 / 重写的答返回 null，不发请求

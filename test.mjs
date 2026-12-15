@@ -4,11 +4,11 @@
 // 整表的形状、片名与切片、以及报错要说清是哪个参数。
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
-import { createClient, callMem, putRound, putPiece, roundPieces, chunkThinking, roundDirOf } from './index.mjs'
+import { createClient, parseLandSpec, usableRoles, createTransport, callMem, putRound, putPiece, roundPieces, chunkThinking, roundDirOf } from './index.mjs'
 
 // ── 一张表怎么摊成片 ────────────────────────────────────────────────
 {
-  const p = roundPieces({ q: '问', a: '答', thought: '想', session: 's' })
+  const p = roundPieces({ q: '问', a: '答', thought: '想' })
   assert.deepEqual(Object.keys(p), ['q.md', 'a.md', 't/001.md'])
   assert.equal(p['q.md'], '问')
 
@@ -40,13 +40,23 @@ import { createClient, callMem, putRound, putPiece, roundPieces, chunkThinking, 
 // 真服务不在的时候这条也能跑：要验的是请求的形状（JSON-RPC tools/call、
 // name=mem、整表走 args、Bearer 头），不是服务端的实现。
 const seen = []
+// 落点由服务端给（role 的 --land），客户端读回来用。
+let IDENTITY_LAND = 'A/b@main:chat'
+// 这个身份能声明哪些 role（服务端算的，客户端只读）。
+let IDENTITY_ROLES = ['zero-chat', 'zero-readonly']
 const server = createServer((req, res) => {
   let body = ''
   req.on('data', (d) => (body += d))
   req.on('end', () => {
+    res.setHeader('content-type', 'application/json')
+    // /identity：落点从这条读（GET，没有 body）。
+    if (req.url === '/identity') {
+      seen.push({ url: req.url, auth: req.headers.authorization, json: null })
+      res.end(JSON.stringify({ blocks: [], inject: false, land: IDENTITY_LAND, roles: IDENTITY_ROLES }))
+      return
+    }
     const json = body ? JSON.parse(body) : null
     seen.push({ url: req.url, auth: req.headers.authorization, json })
-    res.setHeader('content-type', 'application/json')
     if (json?.params?.arguments?.cmd === 'boom') {
       res.end(JSON.stringify({ jsonrpc: '2.0', id: json.id, error: { message: '地址不存在' } }))
       return
@@ -100,7 +110,7 @@ const server = createServer((req, res) => {
               type: 'text',
               text:
                 n > 0
-                  ? `ok ${n} pieces in A/b@main:sessions/s-1/2026-11-11/069/113032.322000-local`
+                  ? `ok ${n} pieces in A/b@main:chat/2026-11-11/069/113032.322000-local`
                   : 'ok A/b@main:notes/2026-11-11/135/223126.005818-local.md',
             },
           ],
@@ -117,13 +127,12 @@ const client = createClient({ endpoint, token: 'tok-1', identityName: 'weft' })
 const round = await client.putRound({
   branch: 'A/b@main',
   path: 'record',
-  session: 's-1',
   at: '2026-11-11T11:30:32.322+08:00',
   q: '问的是什么',
   a: '答的是什么',
   thought: '想',
 })
-assert.equal(round.dir, 'A/b@main:sessions/s-1/2026-11-11/069/113032.322000-local')
+assert.equal(round.dir, 'A/b@main:chat/2026-11-11/069/113032.322000-local')
 assert.deepEqual(round.pieces, ['a.md', 'q.md', 't/001.md'])
 
 const req1 = seen.at(-1)
@@ -133,7 +142,7 @@ assert.equal(req1.json.params.name, 'mem')
 assert.equal(req1.auth, 'Bearer tok-1')
 assert.equal(
   req1.json.params.arguments.cmd,
-  'put record/ --branch A/b@main --session s-1 --at 2026-11-11T11:30:32.322+08:00',
+  'put record/ --branch A/b@main --at 2026-11-11T11:30:32.322+08:00',
 )
 // 正文一个字都不在 cmd 里：分号、换行、`--at` 字样都只是数据。
 assert.deepEqual(req1.json.params.arguments.args, {
@@ -145,7 +154,6 @@ assert.deepEqual(req1.json.params.arguments.args, {
 // 单片写入：--as 说片名，正文走 vars。没给 path 就是分支根，不补斜杠。
 const one = await client.putPiece({
   branch: 'A/b@main',
-  session: 's-1',
   name: 'q.md',
   text: '单片',
   at: '2026-11-11T11:30:32.322+08:00',
@@ -154,7 +162,7 @@ assert.equal(one.dir, 'A/b@main:notes/2026-11-11/135/223126.005818-local.md')
 const req2 = seen.at(-1)
 assert.equal(
   req2.json.params.arguments.cmd,
-  'put --branch A/b@main --session s-1 --as q.md --at 2026-11-11T11:30:32.322+08:00',
+  'put --branch A/b@main --as q.md --at 2026-11-11T11:30:32.322+08:00',
 )
 assert.equal(req2.json.params.arguments.vars.TEXT, '单片')
 
@@ -164,10 +172,10 @@ await assert.rejects(() => client.call('iserror'), /动词拒绝了/)
 
 // ── 落盘钩子：一轮一次、去重、空轮不写 ───────────
 {
-  const record = client.record({ branch: 'A/b@main', path: 'record', session: 's-1' })
+  const record = client.record({ branch: 'A/b@main', path: 'record' })
   const out = await record({ q: '问', a: '答', thought: '想' })
   assert.ok(out.dir, '落盘钩子要给出轮次目录')
-  assert.match(seen.at(-1).json.params.arguments.cmd, /^put record\/ --branch A\/b@main --session s-1 --at /)
+  assert.match(seen.at(-1).json.params.arguments.cmd, /^put record\/ --branch A\/b@main --at /)
 
   // 同一条答不写第二遍：答的全文哈希就是键。
   const n = seen.length
@@ -183,7 +191,7 @@ await assert.rejects(() => client.call('iserror'), /动词拒绝了/)
   assert.equal(seen.length, m, '空轮次不该发请求')
 
   // thought:false 时思维链不进库。
-  const noThought = client.record({ branch: 'A/b@main', session: 's-1', thought: false })
+  const noThought = client.record({ branch: 'A/b@main', thought: false })
   await noThought({ q: '问', a: '答三', thought: '这段不该出现' })
   assert.deepEqual(Object.keys(seen.at(-1).json.params.arguments.args), ['q.md', 'a.md'])
 }
@@ -272,11 +280,10 @@ await assert.rejects(() => client.call('iserror'), /动词拒绝了/)
 // ── 缺参数要报出是哪个参数 ──────────────────────────────────────────
 {
   const t = dummyTransport(client)
-  await assert.rejects(() => putRound(t, { session: 's', q: '问' }), /branch is required/)
-  await assert.rejects(() => putRound(t, { branch: 'A@b', q: '问' }), /session is required/)
-  await assert.rejects(() => putRound(t, { branch: 'A@b', session: 's' }), /nothing to write/)
-  await assert.rejects(() => putPiece(t, { branch: 'A@b', session: 's', name: 'q.md' }), /no text/)
-  await assert.rejects(() => putPiece(t, { branch: 'A@b', session: 's', text: 'x' }), /name is required/)
+  await assert.rejects(() => putRound(t, { q: '问' }), /branch is required/)
+    await assert.rejects(() => putRound(t, { branch: 'A@b' }), /nothing to write/)
+  await assert.rejects(() => putPiece(t, { branch: 'A@b', name: 'q.md' }), /no text/)
+  await assert.rejects(() => putPiece(t, { branch: 'A@b', text: 'x' }), /name is required/)
 }
 
 // ── 回复解析：读不出轮次目录不算失败 ────────────────────────────────
@@ -288,7 +295,44 @@ await assert.rejects(() => client.call('iserror'), /动词拒绝了/)
 
 // 一个只会收下请求、不真连服务端的传输，用来测参数校验。
 function dummyTransport() {
-  return { call: async () => 'ok 1 pieces in A/b@main:sessions/s/x', close() {} }
+  return { call: async () => 'ok 1 pieces in A/b@main:chat/x', close() {} }
+}
+
+// ── 落点：从 /identity 读，不猜 ──────────────────────────────────
+{
+  // 没有 branch/path 的 record 用 role 的 land 补上。
+  IDENTITY_LAND = 'A/b@main:chat'
+  const rec = createClient({ endpoint, token: 'tok-1' }).record({})
+  await rec({ q: '问', a: '落点来自 land' })
+  const cmd = seen.at(-1).json.params.arguments.cmd
+  assert.match(cmd, /^put chat\/ --branch A\/b@main --at /, cmd)
+
+  // land 为空：没有落点就不猜，不发 put。
+  // 数的是 /mcp 的调用（读 /identity 本身也算一次请求）。
+  IDENTITY_LAND = ''
+  const puts = () => seen.filter((x) => x.url === '/mcp').length
+  const before = puts()
+  const rec2 = createClient({ endpoint, token: 'tok-1' }).record({})
+  assert.equal(await rec2({ q: '问', a: '没有落点' }), null)
+  assert.equal(puts(), before, '没落点就不该发 put（猜一个会写出没人要的树）')
+
+  // 可用的 role 名单也从 /identity 读；读不到就是空数组，不猜。
+  assert.deepEqual(await usableRoles(createTransport({ endpoint, token: 'tok-1' }, { authHeaders: () => ({}) }), { endpoint, token: 'tok-1' }, () => ({})), ['zero-chat', 'zero-readonly'])
+  IDENTITY_ROLES = []
+  assert.deepEqual(await usableRoles(createTransport({ endpoint, token: 'tok-1' }, { authHeaders: () => ({}) }), { endpoint, token: 'tok-1' }, () => ({})), [])
+  IDENTITY_ROLES = ['zero-chat', 'zero-readonly']
+
+  // 形状不对的 land 也当没有。
+  assert.equal(parseLandSpec('nonsense'), null)
+  assert.equal(parseLandSpec('A/b@main'), null, '没有 :tree 就不是落点')
+  assert.deepEqual(parseLandSpec('A/b@main:chat/deep'), {
+    project: 'A/b',
+    branch: 'main',
+    tree: 'chat/deep',
+    spec: 'A/b@main:chat/deep',
+  })
+
+  console.log('ok — 落点：从 /identity 读，没有就不猜')
 }
 
 server.close()

@@ -17,13 +17,20 @@
 //
 // # 落盘形状是服务端的，不是这里的
 //
-// 这里**不拼路径**。轮次坐标（会话、时刻、片名）交给服务端，形状由
-// 服务端的唯一落盘规则决定：
+// 这里**不拼路径**。轮次坐标（时刻、片名）和落点（树名）交给服务端，
+// 形状由服务端的唯一落盘规则决定：
 //
-//	sessions/<会话id>/<日期>/<槽>/<轮次id>/<片名>
+//	<树名>/<日期>/<槽>/<轮次id>/<片名>
 //
 // 客户端拼路径的后果是两边各有一份形状，改一处忘一处，于是库里同时存在
 // 两种布局——这正是要避免的那件事。
+//
+// # 落点从哪来
+//
+// 服务端不认「会话」，也不替你选落点。落点写在 role 里（`--land
+// proj@branch:tree`），`whoami` 把这一条报回来，这里读它。
+// 没角色凭证读不到 land 时，调用方自己给 branch/path——两条路都行，
+// 但绝不由这个包猜。
 
 import { createHash } from 'node:crypto'
 
@@ -56,9 +63,19 @@ export function createClient(cfg = {}) {
     authHeaders,
     debug: cfg.debug || (() => {}),
   })
+  // 落点读一次就记住：它是凭证的部署事实，不是每轮都会变的东西。
+  // 读失败记成 null（不是 undefined），于是不会每次调用都重试一遍。
+  let landCache
+  const land = async () => {
+    if (landCache !== undefined) return landCache
+    landCache = await fetchLand(transport, cfg, authHeaders)
+    return landCache
+  }
   return {
     /** 原样调 mem。返回值就是服务端的正文投影，不加壳。 */
     call: (cmd, opts) => callMem(transport, cmd, opts),
+    /** 这个凭证的 role 声明的落点（{project,branch,tree,spec}）或 null。 */
+    land,
     /** 一次写完一轮（推荐入口）。 */
     putRound: (round, opts) => putRound(transport, round, opts),
     /** 一次写一片（边聊边写时用；同一 --at 会追加到同一轮目录）。 */
@@ -68,7 +85,7 @@ export function createClient(cfg = {}) {
      *
      * 返回的函数收一轮 {q,a,thought}，去重、取时刻、切片、整表一次写完。
      */
-    record: (hookOpts) => createRecorder(transport, hookOpts),
+    record: (hookOpts) => createRecorder(transport, { ...hookOpts, land }),
     /**
      * 自动注入钩子：把它挂到「这一轮开始」上。
      *
@@ -97,9 +114,9 @@ export function createClient(cfg = {}) {
  *
  * @param {object} transport
  * @param {object} opts
- * @param {string} opts.branch        写进哪条版本线。必填。
- * @param {string} [opts.path]        分支里的哪个目录
- * @param {string|number} [opts.session] 会话 id
+ * @param {string} [opts.branch]      写进哪条版本线。缺省取 role 的 land。
+ * @param {string} [opts.path]        分支里的哪个目录（缺省同样取 land 的树）
+ * @param {() => Promise<object|null>} [opts.land] 取落点（createClient 内部用）
  * @param {boolean} [opts.thought]    是否连思维链一起写（缺省 true）
  * @param {number} [opts.limit]       思维链每片上限
  * @param {number} [opts.keep]        记住多少条去重键（缺省 256）
@@ -111,10 +128,14 @@ export function createRecorder(transport, opts = {}) {
   const seen = new Set()
   const keep = opts.keep ?? 256
   return async function record(turn = {}) {
+    const l = !opts.branch || !opts.path ? await opts.land?.() : null
+    const branch = opts.branch || (l ? `${l.project}@${l.branch}` : '')
+    // 没有落点（配置没写、role 也没配 land）就不写：猜一个落点会往一棵
+    // 没人指定过的树里写数据。与 dsh 侧「没声明落点就不落盘」同一条。
+    if (!branch) return null
     const round = {
-      branch: opts.branch,
-      path: opts.path,
-      session: opts.session,
+      branch,
+      path: opts.path || (l ? l.tree : opts.path),
       at: new Date().toISOString(),
       q: turn.q,
       a: turn.a,
@@ -214,8 +235,8 @@ export function createInjector(transport, opts = {}) {
  *
  * 输出形状（服务端给的）：
  *
- *	proj@branch:sessions/x/q.md (0.02)
- *	    ↳ same turn x1: proj@branch:sessions/x/a.md
+ *	proj@branch:chat/2026-11-11/069/113032-x/q.md (0.02)
+ *	    ↳ same turn x1: proj@branch:chat/2026-11-11/069/113032-x/a.md
  *
  * 按行取第一个 token，不按整篇扫正则——正文里出现一个像地址的字符串
  * 不该让它被当成地址去读。
@@ -379,8 +400,8 @@ export async function callMem(transport, cmd, { vars, args, timeoutMs = 15000, s
  * @param {object} round
  * @param {string} round.branch   写进哪条版本线（`proj@branch`）。必填——
  *                                猜分支就是写进另一条线且不报错。
- * @param {string} [round.path]   写到分支里的哪个目录（缺省=分支根）。
- * @param {string} round.session  会话 id。轮次必须有会话，服务端会拒空值。
+ * @param {string} [round.path]   写到哪棵树（缺省=分支根）。role 的 --land
+ *                                给的就是这个值。
  * @param {string} [round.at]     这一轮的时刻（RFC3339）。重放时必须给，
  *                                否则整段历史都会被标成重放那一天。
  * @param {string} [round.q]      问
@@ -403,15 +424,11 @@ export async function putRound(transport, round, { timeoutMs = 60000 } = {}) {
       'putRound: branch is required — guessing it writes into another version line and reports ok',
     )
   }
-  if (!round.session) {
-    // 服务端也会拒，拒在这里省一次往返，而且报错能指出是哪个参数。
-    throw new Error('putRound: session is required — every round belongs to a session')
-  }
 
   const head = ['put']
   const where = pathArg(round.path)
   if (where) head.push(where)
-  head.push(`--branch ${round.branch}`, `--session ${round.session}`)
+  head.push(`--branch ${round.branch}`)
   if (round.at) head.push(`--at ${round.at}`)
   const cmd = head.join(' ')
 
@@ -429,7 +446,6 @@ export async function putRound(transport, round, { timeoutMs = 60000 } = {}) {
  * @param {object} piece
  * @param {string} piece.branch
  * @param {string} [piece.path]
- * @param {string} piece.session
  * @param {string} piece.name     轮次目录里的相对名：q.md / a.md / t/001.md
  * @param {string} piece.text
  * @param {string} [piece.at]
@@ -440,12 +456,11 @@ export async function putPiece(transport, piece, { timeoutMs = 60000 } = {}) {
   if (!name) throw new Error('putPiece: name is required (q.md, a.md, t/001.md …)')
   if (!text) throw new Error(`putPiece: ${name} has no text — an empty piece is not a piece`)
   if (!piece.branch) throw new Error('putPiece: branch is required')
-  if (!piece.session) throw new Error('putPiece: session is required')
 
   const head = ['put']
   const where = pathArg(piece.path)
   if (where) head.push(where)
-  head.push(`--branch ${piece.branch}`, `--session ${piece.session}`, `--as ${name}`)
+  head.push(`--branch ${piece.branch}`, `--as ${name}`)
   if (piece.at) head.push(`--at ${piece.at}`)
 
   const out = await callMem(transport, head.join(' '), {
@@ -532,7 +547,7 @@ export function chunkThinking(text, limit = PIECE_LIMIT) {
  *
  * 服务端回的第一行是汇总：
  *
- *	ok 4 pieces in proj@branch:sessions/<会话>/<日期>/<槽>/<轮次id>
+ *	ok 4 pieces in proj@branch:<树名>/<日期>/<槽>/<轮次id>
  *
  * 取不到就返回 null，不猜。这个值是给人看与写日志用的，落点本身由
  * 服务端决定——所以读不出来不算失败。
@@ -553,4 +568,80 @@ export function pieceDirOf(text) {
   if (!line.startsWith('ok ')) return null
   const addr = line.slice(3).split(' ')[0]
   return addr || null
+}
+
+/**
+ * 读落点。两个来源，一个形状。
+ *
+ *   /identity  {"land": "proj@branch:tree", …}   有 endpoint 时走这条
+ *   whoami 的 `Land: proj@branch:tree` 行        没有 endpoint（stdio）时走这条
+ *
+ * 两者同源（role 的 --land），所以哪个都行。`/identity` 优先：它本来就
+ * 是「这个身份是什么」的唯一入口，落点是同一件事的一部分。
+ *
+ * 读不到就是 null——**不猜**：猜出来的落点会把数据写进一棵没人指定过的
+ * 树里，而库里会长出一棵树。
+ */
+async function fetchIdentity(transport, cfg, authHeaders) {
+  if (cfg?.endpoint && (cfg.transport || 'http') === 'http') {
+    try {
+      const res = await fetch(`${cfg.endpoint}/identity`, {
+        headers: authHeaders ? authHeaders() : {},
+        signal: AbortSignal.timeout(5000),
+      })
+      if (res.ok) return await res.json()
+    } catch {
+      // 落到 whoami：一条读不到不该让落盘整个不可用。
+    }
+  }
+  return null
+}
+
+async function fetchLand(transport, cfg, authHeaders) {
+  const body = await fetchIdentity(transport, cfg, authHeaders)
+  if (body) {
+    // 服务端答了就是答了：land 为空串也是答案（这个 role 没配落点），
+    // 不再追问 whoami——那会让「没落点」变成两次往返。
+    return parseLandSpec(body?.land)
+  }
+  try {
+    return parseLand(String(await callMem(transport, 'whoami')))
+  } catch {
+    return null
+  }
+}
+
+/**
+ * 这个身份能声明哪些 role。
+ *
+ * 读 `/identity` 的 `roles` 字段——那是服务端算出来的「绑给这张凭证的
+ * 档案」。客户端不能自己列：role 定义在服务端，而且 `role ls` 是 root
+ * 的动词，受限凭证调不动。
+ *
+ * 读不到就是空数组，**不猜**：猜出来的名单会让用户去挂一个不存在的 role，
+ * 而错误要到下一次写入才出现。
+ */
+export async function usableRoles(transport, cfg, authHeaders) {
+  const body = await fetchIdentity(transport, cfg, authHeaders)
+  return Array.isArray(body?.roles) ? body.roles.map(String) : []
+}
+
+/** 从 whoami 的输出里读出落点（`Land: <spec>` 那一行）。 */
+export function parseLand(whoamiText) {
+  const m = /^Land:\s*(\S+)\s*$/m.exec(String(whoamiText || ''))
+  return m ? parseLandSpec(m[1]) : null
+}
+
+/** `proj@branch:tree` → {project, branch, tree, spec}；形状不对返回 null。 */
+export function parseLandSpec(spec) {
+  const s = String(spec || '').trim()
+  if (!s) return null
+  const at = s.indexOf('@')
+  const colon = s.indexOf(':', at + 1)
+  if (at <= 0 || colon <= at + 1) return null
+  const project = s.slice(0, at)
+  const branch = s.slice(at + 1, colon)
+  const tree = s.slice(colon + 1).replace(/^\/+|\/+$/g, '')
+  if (!project || !branch || !tree) return null
+  return { project, branch, tree, spec: s }
 }
